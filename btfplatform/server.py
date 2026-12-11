@@ -472,7 +472,12 @@ class BtfHandler(BaseHTTPRequestHandler):
         if m:
             kid, sub = m.group(1), m.group(2)
             if method == "GET" and sub:
+                # Verify the kernel still exists before streaming: a
+                # concurrent delete may have unlinked the blob.
+                s.get_kernel(kid)
                 p = s.kernel_blob_path(kid)
+                if not p.is_file():
+                    raise KeyError(f"kernel BTF blob missing for {kid}")
                 return self._stream_file(p, "application/octet-stream",
                                          filename=f"{kid}.btf")
             if method == "GET":
@@ -616,9 +621,12 @@ class BtfHandler(BaseHTTPRequestHandler):
                     accesses = [{"root": obj.get("root"),
                                  "path": obj.get("path", "")}]
                 if obj.get("fixture_id") or obj.get("sample"):
+                    # Stream the fixture through the file-backed path so a
+                    # 32 MiB fixture is never copied into the request heap.
                     p = self.store.library.fixture_path(
                         str(obj.get("fixture_id") or obj.get("sample")))
-                    data = p.read_bytes()
+                    src_cm = open_validated_index(str(p))
+                    idx = src_cm.__enter__()
                 else:
                     data = self._btf_from_json(obj)
             elif ctype.startswith("multipart/form-data"):
@@ -642,7 +650,7 @@ class BtfHandler(BaseHTTPRequestHandler):
             if spool:
                 src_cm = open_validated_index(spool)
                 idx = src_cm.__enter__()
-            else:
+            elif idx is None:
                 if data is None:
                     raise ValueError(
                         "trim requires BTF bytes (btf_b64/hex/raw body)")

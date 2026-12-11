@@ -78,7 +78,7 @@ class ApiTests(unittest.TestCase):
     def test_fixture_raw_and_manifest(self):
         st, fx = self.json_call("GET", "/api/v1/fixtures")
         self.assertEqual(st, 200)
-        self.assertEqual(len(fx["fixtures"]), 24)
+        self.assertEqual(len(fx["fixtures"]), 29)
         st, _h, raw = self.call("GET", "/api/v1/fixtures/valid_minimal/raw")
         self.assertEqual(st, 200)
         self.assertEqual(raw, (SAMPLES / "valid_minimal.btf").read_bytes())

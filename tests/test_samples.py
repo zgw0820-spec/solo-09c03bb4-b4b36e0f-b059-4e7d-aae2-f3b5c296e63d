@@ -71,6 +71,34 @@ class SampleCorpusTests(unittest.TestCase):
             rep = verify_bytes((SAMPLES / e["file"]).read_bytes())
             self.assertFalse(rep["valid"], e["id"])
 
+    def test_combined_ptr_and_value_ring_rejected(self):
+        # A legal PTR ring coexisting with an anonymous value ring must still
+        # be rejected, even though the packet also contains a PTR edge.
+        raw = (SAMPLES / "bad_cycle_with_ptr.btf").read_bytes()
+        rep = verify_bytes(raw)
+        self.assertFalse(rep["valid"])
+        self.assertEqual(rep["error"]["code"], "non_pointer_cycle")
+        self.assertEqual(rep["error"]["offset"], 104)
+
+    def test_kflag_non_scalar_bitfield_and_member_extent_rejected(self):
+        for fid, code in [("bad_bitfield_base", "bitfield_base_not_scalar"),
+                          ("bad_kflag_member_size", "member_out_of_range")]:
+            raw = (SAMPLES / f"{fid}.btf").read_bytes()
+            rep = verify_bytes(raw)
+            self.assertFalse(rep["valid"], fid)
+            self.assertEqual(rep["error"]["code"], code, rep["error"])
+            self.assertIsInstance(rep["error"]["offset"], int)
+
+    def test_enum_bitfield_is_legal(self):
+        # ENUM / ENUM64 bitfield bases are legitimate; ensure no over-reject.
+        from btfplatform.btf import BtfWriter
+        w = BtfWriter()
+        i_int = w.add_int("int", 32, encoding=1)
+        enum = w.add_enum("e", [("A", 0), ("B", 1)], size=4)
+        w.add_struct("s", [("f", enum, (2 << 24) | 0)], size=4,
+                     bitfields=True)
+        self.assertTrue(verify_bytes(w.serialize())["valid"])
+
     def test_32mb_fixture_exact_size_and_limits(self):
         e = next(x for x in MANIFEST["fixtures"] if x["id"] == "valid_32mb")
         p = SAMPLES / e["file"]

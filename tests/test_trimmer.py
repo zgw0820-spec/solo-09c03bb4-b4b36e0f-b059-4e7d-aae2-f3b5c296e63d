@@ -131,3 +131,67 @@ class TrimmerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrimmerRegressionTests(unittest.TestCase):
+    """Regression coverage for the modifier / shared-target export defects."""
+
+    def _index(self, data):
+        from btfplatform.btf import BytesSource, read_header, BtfIndex
+        return BtfIndex(BytesSource(data), read_header(BytesSource(data)))
+
+    def test_anonymous_const_composite_export_is_consistent(self):
+        from btfplatform.samplegen import build_valid_anon_modifier
+        idx = self._index(build_valid_anon_modifier())
+        specs = [{"root": "outer", "path": ".x"}]
+        rp = resolve_access(idx, "outer", ".x")
+        # Resolution reaches x through the anonymous CONST-member composite.
+        self.assertEqual(len(rp.hops[0]["anonymous_chain"]), 1)
+        data, man, cons = export_bundle(idx, [rp], specs)
+        self.assertTrue(cons["all_relocations_consistent"],
+                        [c.get("differences") for c in cons["comparisons"]
+                         if not c["match"]])
+        self.assertTrue(verify_bytes(data)["valid"])
+        # The anonymous CONST modifier must survive so the member can be
+        # renumbered to the retained inner STRUCT.
+        self.assertIn("CONST", verify_bytes(data)["summary"]["kind_counts"])
+
+    def test_shared_ptr_target_uses_traversed_composite_not_duplicate_fwd(self):
+        from btfplatform.samplegen import build_valid_shared_ptr_target
+        idx = self._index(build_valid_shared_ptr_target())
+        specs = [{"root": "root", "path": ".p"},
+                 {"root": "root", "path": ".q->x"}]
+        paths = [resolve_access(idx, s["root"], s["path"]) for s in specs]
+        data, man, cons = export_bundle(idx, paths, specs)
+        self.assertTrue(cons["all_relocations_consistent"],
+                        [c.get("differences") for c in cons["comparisons"]
+                         if not c["match"]])
+        self.assertEqual(man.generated_fwds, [])
+        eidx = self._index(data)
+        names = [eidx.name(eidx.type(i).name_off)
+                 for i in range(1, eidx.type_count + 1)]
+        # No same-name FWD next to the traversed 'shared' STRUCT.
+        self.assertEqual(names.count("shared"), 1)
+        self.assertIn("shared", names)
+
+    def test_combined_fwd_and_traversal_keeps_modifier_chain(self):
+        # terminal PTR -> CONST -> S plus -> traversal of S: the pointer must
+        # keep its CONST chain and point at the traversed composite.
+        from btfplatform.btf import BtfWriter
+        w = BtfWriter()
+        i = w.add_int("int", 32, encoding=1)
+        s = w.add_struct("S", [("x", i, 0)], size=4)
+        c = w.add_const(s)
+        p = w.add_ptr(c)
+        q = w.add_ptr(s)
+        w.add_struct("root", [("p", p, 0), ("q", q, 8)], size=16)
+        idx = self._index(w.serialize())
+        specs = [{"root": "root", "path": ".p"},
+                 {"root": "root", "path": ".q->x"}]
+        paths = [resolve_access(idx, s2["root"], s2["path"]) for s2 in specs]
+        data, man, cons = export_bundle(idx, paths, specs)
+        self.assertTrue(cons["all_relocations_consistent"])
+        self.assertEqual(man.generated_fwds, [])
+        # The anonymous CONST modifier survives (kind, not a string name).
+        self.assertGreaterEqual(
+            verify_bytes(data)["summary"]["kind_counts"].get("CONST", 0), 1)

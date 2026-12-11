@@ -419,6 +419,83 @@ def build_bad_type_header_tail() -> bytes:
     return hdr + type_sec + str_sec
 
 
+def build_bad_cycle_with_ptr() -> bytes:
+    """A legal PTR ring *plus* an anonymous value ring in the same packet.
+
+    ``outer.next`` is a PTR edge (legal on its own) and ``outer.anon.self`` is
+    an anonymous value edge back to ``outer``; the value ring must still be
+    rejected even though a PTR exists elsewhere on the cycle's node set.
+    """
+    w = BtfWriter()
+    i_int = w.add_int("int", 32, encoding=1)              # 1
+    p_next = w.add_ptr(0)                                 # 2 -> outer
+    # id 3: anonymous STRUCT { struct outer self; } (value edge -> outer 4)
+    anon_no = w.add_string("")
+    w._append(anon_no, make_info(KIND_STRUCT, vlen=1), 8)
+    self_no = w.add_string("self")
+    w.records[2] = struct.pack("<III", anon_no,
+                               make_info(KIND_STRUCT, vlen=1), 8) + \
+        struct.pack("<III", self_no, 4, 0)
+    w.add_struct("outer", [("next", p_next, 8), ("", 3, 0)], size=16)  # 4
+    w.patch_third(p_next, 4)
+    return w.serialize()
+
+
+def build_bad_bitfield_base() -> bytes:
+    """A PTR member in a kind_flag=1 STRUCT carrying a non-zero width."""
+    w = BtfWriter()
+    i_int = w.add_int("int", 32, encoding=1)              # 1
+    p = w.add_ptr(i_int)                                  # 2 PTR -> int
+    enc = (8 << 24) | 0                                    # width 8 on a PTR
+    w.add_struct("bf_bad_base", [("ptrbf", p, enc)], size=16,
+                 bitfields=True)                           # 3
+    return w.serialize()
+
+
+def build_bad_kflag_member_size() -> bytes:
+    """A byte-aligned non-bitfield member in a kind_flag=1 container whose
+    declared storage runs past the container size."""
+    w = BtfWriter()
+    i_int = w.add_int("int", 32, encoding=1)              # 1
+    # 4-byte container; second int placed at bit offset 56 (byte 7) -> 8..12.
+    w.add_struct("bf_over", [("a", i_int, 0), ("b", i_int, 56)], size=4,
+                 bitfields=True)                           # 2
+    return w.serialize()
+
+
+def build_valid_anon_modifier() -> bytes:
+    """An anonymous member whose direct type is ``const inner_struct``.
+
+    Exercises (a) resolution through an anonymous *modified* composite and
+    (b) trimming: the anonymous member's modifier chain must be retained so the
+    export can renumber it, and re-resolution must stay consistent.
+    """
+    w = BtfWriter()
+    i_int = w.add_int("int", 32, encoding=1)              # 1
+    inner = w.add_struct("inner", [("x", i_int, 0)], size=4)   # 2
+    c_inner = w.add_const(inner)                          # 3 CONST -> inner
+    w.add_struct("outer", [("", c_inner, 16)], size=32)    # 4
+    return w.serialize()
+
+
+def build_valid_shared_ptr_target() -> bytes:
+    """One PTR reaches a named struct only through ``const`` (untraversed),
+    while another PTR to the same struct is traversed via ``->``.
+
+    The export must reuse the traversed real composite for the first pointer
+    (keeping its modifier chain) instead of emitting a second, same-name FWD.
+    """
+    w = BtfWriter()
+    i_int = w.add_int("int", 32, encoding=1)              # 1
+    target = w.add_struct("shared", [("x", i_int, 0)], size=4)  # 2
+    c_target = w.add_const(target)                        # 3 CONST -> shared
+    p_ty = w.add_ptr(c_target)                            # 4 PTR -> CONST
+    p_direct = w.add_ptr(target)                          # 5 PTR -> shared
+    w.add_struct("root", [("p", p_ty, 0), ("q", p_direct, 8)],
+                 size=16)                                 # 6
+    return w.serialize()
+
+
 # ---------------------------------------------------------------------------
 # Catalog / manifest
 # ---------------------------------------------------------------------------
@@ -456,6 +533,16 @@ FIXTURES: list[FixtureSpec] = [
                 "legal-ambiguous-name", "valid", build_valid_ambiguous_root,
                 description="Two STRUCT records named dup_name (root ambiguity "
                             "scenario)."),
+    FixtureSpec("valid_anon_modifier", "valid_anon_modifier.btf",
+                "probe-scenario", "valid", build_valid_anon_modifier,
+                description="Anonymous member whose type is a CONST-modified "
+                            "inner STRUCT (resolution + export modifier chain).",
+                library_allowed=True),
+    FixtureSpec("valid_shared_ptr_target", "valid_shared_ptr_target.btf",
+                "probe-scenario", "valid", build_valid_shared_ptr_target,
+                description="Two PTRs to one named struct (const-wrapped vs "
+                            "direct); export must not emit a duplicate FWD.",
+                library_allowed=True),
     FixtureSpec("valid_probe_demo_a", "valid_probe_demo_a.btf",
                 "probe-scenario", "valid", lambda: build_demo_kernel("a"),
                 description="Rich task_struct kernel variant A: anonymous "
@@ -542,6 +629,22 @@ FIXTURES: list[FixtureSpec] = [
                 "member_truncated", 64,
                 "STRUCT vlen=2 but the second member is cut after 4 bytes; "
                 "incomplete member starts at 64."),
+    FixtureSpec("bad_cycle_with_ptr", "bad_cycle_with_ptr.btf",
+                "non-pointer-cycle", "invalid", build_bad_cycle_with_ptr,
+                "non_pointer_cycle", 104,
+                "A legal PTR ring coexists with an anonymous value ring "
+                "(outer.anon.self -> outer); the value ring is rejected even "
+                "though a PTR edge exists in the same packet."),
+    FixtureSpec("bad_bitfield_base", "bad_bitfield_base.btf",
+                "bitfield-oob", "invalid", build_bad_bitfield_base,
+                "bitfield_base_not_scalar", 72,
+                "kind_flag=1 STRUCT sets a bitfield width on a PTR base; "
+                "widths are only legal on INT/ENUM/ENUM64."),
+    FixtureSpec("bad_kflag_member_size", "bad_kflag_member_size.btf",
+                "bitfield-oob", "invalid", build_bad_kflag_member_size,
+                "member_out_of_range", 72,
+                "kind_flag=1 STRUCT with a byte-aligned non-bitfield member "
+                "whose 4-byte extent [8,12) exceeds the 4-byte container."),
     FixtureSpec("bad_type_header_tail", "bad_type_header_tail.btf",
                 "broken-tail", "invalid", build_bad_type_header_tail,
                 "type_record_truncated", None,

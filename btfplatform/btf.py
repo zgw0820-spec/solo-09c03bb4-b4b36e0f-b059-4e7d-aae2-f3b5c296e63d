@@ -15,6 +15,7 @@ from __future__ import annotations
 import array
 import os
 import struct
+import zlib
 from dataclasses import dataclass, field
 from typing import Iterator, Optional, Sequence
 
@@ -96,6 +97,10 @@ FWD_ENUM = 2
 #: The platform scope of this service is 64-bit little-endian BTF v1; BTF does
 #: not store a per-PTR width, so pointer terminals are 8 bytes / 64 bits.
 DEFAULT_PTR_SIZE_BYTES = 8
+
+#: Upper bound on the decoded-name memo cache.  Names outside the resident
+#: working set are re-read from the (file-backed) source on demand.
+_NAME_CACHE_LIMIT = 8192
 
 # INT int_data bit layout
 INT_ENCODING_SIGNED = 1 << 0
@@ -436,6 +441,12 @@ class BtfIndex:
         self._names: dict[int, str] = {}
         self._name_by_id: Optional[dict[int, list[int]]] = None
         self._composite_by_name: Optional[dict[str, list[int]]] = None
+        # Compact composite-name search index: parallel arrays of type ids and
+        # 32-bit CRC32 hashes of their names.  For a packet with 100k+ distinct
+        # composite names this stays under a couple of MiB instead of the tens
+        # of MiB a ``dict[str, ...]`` of decoded strings would take.
+        self._comp_ids: Optional[array.array] = None
+        self._comp_hashes: Optional[array.array] = None
         self._walk()
 
     # -- construction -------------------------------------------------------
@@ -577,6 +588,10 @@ class BtfIndex:
 
     def name(self, name_off: int) -> str:
         if name_off not in self._names:
+            # Bound the cache so a packet with 100k+ distinct names cannot grow
+            # the resolver's RSS without limit; the raw bytes stay on disk.
+            if len(self._names) >= _NAME_CACHE_LIMIT:
+                self._names.clear()
             self._names[name_off] = self.string_bytes(name_off).decode(
                 "utf-8", errors="replace")
         return self._names[name_off]
@@ -610,6 +625,31 @@ class BtfIndex:
             out.append(MemberRec(i, name_off, type_id, raw_off,
                                  t.payload + 12 * i))
         return out
+
+    def iter_members(self, t: TypeRec):
+        """Yield ``(index, name_off, type_id, offset_raw, file_off)`` tuples.
+
+        Allocation-light variant of :meth:`members` for validation scans over
+        very large type sections (no :class:`MemberRec` object per member).
+        """
+        if t.kind not in (KIND_STRUCT, KIND_UNION) or t.vlen == 0:
+            return
+        raw = self.src.read(t.payload, 12 * t.vlen)
+        pos = t.payload
+        for i, (name_off, type_id, raw_off) in enumerate(
+                struct.iter_unpack("<III", raw)):
+            yield i, name_off, type_id, raw_off, pos
+            pos += 12
+
+    def first_member_attrs(self, t: TypeRec):
+        """``(name_off, type_id, offset_raw)`` of member 0, or ``None``.
+
+        Avoids materialising a per-member object list when a check only needs
+        to know whether/where a member exists (fast path for huge packets).
+        """
+        if t.kind not in (KIND_STRUCT, KIND_UNION) or t.vlen == 0:
+            return None
+        return struct.unpack_from("<III", self.src.read(t.payload, 12))
 
     def enum_entries(self, t: TypeRec) -> list[tuple[int, int, int]]:
         if t.vlen == 0:
@@ -651,7 +691,49 @@ class BtfIndex:
 
     # -- name indexes -------------------------------------------------------
 
+    def _build_composite_index(self) -> None:
+        ids = array.array("I")
+        hashes = array.array("I")
+        append_id = ids.append
+        append_hash = hashes.append
+        for tid in range(1, self.type_count + 1):
+            i = tid - 1
+            info = self.info[i]
+            if info_kind(info) not in COMPOSITE_KINDS:
+                continue
+            append_id(tid)
+            append_hash(zlib.crc32(self.string_bytes(self.nameoff[i]))
+                        & 0xFFFFFFFF)
+        self._comp_ids = ids
+        self._comp_hashes = hashes
+
+    def composite_ids_by_name(self, name: str) -> list[int]:
+        """Type ids of STRUCT/UNION records whose name equals ``name``.
+
+        Uses the compact CRC32 index (one pread per candidate, no big dict),
+        so a 32 MiB packet with many distinct names stays memory-frugal.
+        """
+        if self._comp_ids is None:
+            self._build_composite_index()
+        want = zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFF
+        ids = self._comp_ids
+        hashes = self._comp_hashes
+        assert ids is not None and hashes is not None
+        out: list[int] = []
+        for i, h in enumerate(hashes):
+            if h == want:
+                tid = ids[i]
+                if self.name(self.nameoff[tid - 1]) == name:
+                    out.append(tid)
+        return out
+
     def composite_by_name(self) -> dict[str, list[int]]:
+        """Full ``name -> [type ids]`` map for STRUCT/UNION records.
+
+        This is a convenience API for small/in-memory indexes; on large
+        packets prefer :meth:`composite_ids_by_name`, which does not build a
+        decoded-string dictionary.
+        """
         if self._composite_by_name is None:
             idx: dict[str, list[int]] = {}
             for tid in range(1, self.type_count + 1):

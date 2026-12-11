@@ -213,7 +213,7 @@ def phase_http() -> None:
 
         # fixtures
         st, fx = c.json("GET", "/api/v1/fixtures")
-        check("fixtures catalog 24", st == 200 and len(fx["fixtures"]) == 24,
+        check("fixtures catalog 29", st == 200 and len(fx["fixtures"]) == 29,
               f"got {len(fx.get('fixtures', []))}")
 
         # verify defective corpus through the API (verdict style + strict)
@@ -249,8 +249,10 @@ def phase_http() -> None:
 
         # library seed + admission gates + byte identity
         st, lib = c.json("GET", "/api/v1/library/samples")
-        check("library seeded with 3 legal samples",
-              st == 200 and len(lib["samples"]) == 3, str(lib)[:300])
+        expected_seed = sum(1 for e in manifest["fixtures"]
+                            if e.get("library_allowed") and e["verdict"] == "valid")
+        check(f"library seeded with {expected_seed} legal samples",
+              st == 200 and len(lib["samples"]) == expected_seed, str(lib)[:300])
 
         bad_cycle = (SAMPLES_DIR / "bad_nonpointer_cycle_direct.btf").read_bytes()
         st, rep = c.json("POST", "/api/v1/library/samples?name=bad", bad_cycle,

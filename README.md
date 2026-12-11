@@ -50,7 +50,7 @@ python3 -m btfplatform.samplegen --out samples     # 生成/刷新样本库（�
 
 ```bash
 bash scripts/acceptance.sh
-# 重新生成样本 → 36 个 unittest → 拉起子进程跑 116 项端到端验收
+# 重新生成样本 → 44 个 unittest → 拉起子进程跑 124 项端到端验收
 # （含全部坏样本偏移断言、32MiB 内存增幅、慢下载不阻塞删除）
 ```
 
@@ -69,7 +69,7 @@ bash scripts/acceptance.sh
 ├── btfplatform/
 │   ├── btf.py                # 常量、有界 Source(File/Bytes)、紧凑 BtfIndex、BtfWriter
 │   ├── validator.py          # 头/节/字符串/类型/引用/位域/环 核验 + 字节精确错误
-│   ├── samplegen.py          # 24 个确定性样本 + manifest（生成时自检偏移）
+│   ├── samplegen.py          # 29 个确定性样本 + manifest（生成时自检偏移）
 │   ├── library.py            # 样本库持久化 + 七类准入闸门
 │   ├── resolve.py            # . / -> 路径解析、位偏移/位宽/对齐、整单拒收
 │   ├── trimmer.py            # 合并裁剪、FWD 改写、重定位一致性比对
@@ -78,7 +78,7 @@ bash scripts/acceptance.sh
 │   ├── cli.py                # verify / gen-samples / resolve / trim / serve
 │   └── acceptance.py         # 116 项端到端验收（自启子进程）
 ├── samples/                  # 随交付的 .btf 样本 + manifest.json（含 32MiB 包）
-├── tests/                    # 38 个 unittest
+├── tests/                    # 44 个 unittest
 └── scripts/
     ├── acceptance.py         # 验收入口
     └── acceptance.sh        # 样本 + 单测 + E2E
@@ -89,7 +89,7 @@ bash scripts/acceptance.sh
 
 ---
 
-## 3. 样本库（`samples/`，24 个确定性文件）
+## 3. 样本库（`samples/`，29 个确定性文件）
 
 `GET /api/v1/fixtures` 返回 `samples/manifest.json` 的目录（含每个样本的
 `expect.code/expect.offset`）。每个坏样本都由生成器在产出后用本引擎复核，
@@ -120,6 +120,9 @@ manifest 中的期望码/偏移与引擎实际输出一致；验收脚本会再�
 | `bad_bitfield_out_of_range` | 32 位容器内 `(width=8)@bit28` 终于 36 > 32 | invalid | `bitfield_out_of_range` | **60**（member.offset 字段） |
 | `bad_bitfield_width` | 位域宽 64 > 基 INT 32 | invalid | `bitfield_width_too_large` | **60** |
 | `bad_bitfield_tail` | STRUCT vlen=2 但第二个成员只剩 4 字节（断尾） | invalid | `member_truncated` | **64**（残缺成员起点） |
+| `bad_cycle_with_ptr` | 合法 PTR 环与匿名值环（`outer.anon.self→outer`）共存 | invalid | `non_pointer_cycle` | **104**（闭合 member.type） |
+| `bad_bitfield_base` | `kflag=1` 容器给 PTR 基类型设位域宽 | invalid | `bitfield_base_not_scalar` | **72**（member.offset） |
+| `bad_kflag_member_size` | `kflag=1` 容器内非位域成员 `[8,12)` 超出 4 字节容器 | invalid | `member_out_of_range` | **72** |
 | `bad_type_header_tail` | 末尾 12 字节类型头只剩 6 字节 | invalid | `type_record_truncated` | **40** |
 
 错误对象统一形态：
@@ -149,6 +152,15 @@ manifest 中的期望码/偏移与引擎实际输出一致；验收脚本会再�
   越界类型的 `type_id/kind/offset`。
 - 环规则与核验一致：**仅允许经过 PTR 的环**（`node→PTR→node`）；无 PTR 的环
   （直接自递归、TYPEDEF 互指、CONST 链成环等）以 `non_pointer_cycle` 拒收。
+  该判定在“去除所有 PTR 节点后的诱导子图”上做环检测，因此**即使同包内还存在
+  合法的 PTR 环**，匿名的值环（`struct { struct self s; }`）或修饰/typedef 环
+  也一定被拒收，报告闭合环边的绝对字节偏移。
+- 位域：`kind_flag=1` 容器的位域基类型必须是 **INT/ENUM/ENUM64**（对 PTR 等
+  其它基类型设位宽 → `bitfield_base_not_scalar`）；宽度/范围越界仍分别报
+  `bitfield_width_too_large` / `bitfield_out_of_range`；`kind_flag=1` 容器内
+  普通（非位域）成员若字节范围超出容器大小 → `member_out_of_range`。
+  （`kind_flag=0` 中的 union 叠加式编码按内核的宽松语义放行，以兼容真实
+  `vmlinux`。）
 - `POST /api/v1/library/select {"fixture_id": "..."}` 把内置样本“选入”库，
   走同一道闸门（所以 `bad_void_record` 等选入返回 422，`valid_whitelist`
   等可采用；同名采用幂等）。
@@ -208,7 +220,7 @@ curl -X POST --data-binary @kernel.btf \
 ### 4.2 样本目录与样本库
 
 ```bash
-GET    /api/v1/fixtures                         # 24 个内置样本目录+期望
+GET    /api/v1/fixtures                         # 29 个内置样本目录+期望
 GET    /api/v1/fixtures/<id>                     # 元数据
 GET    /api/v1/fixtures/<id>/raw                 # 下载原始 .btf（32MiB 流式）
 POST   /api/v1/library/samples                   # 上传入库（raw 或 JSON b64/hex）
@@ -334,11 +346,15 @@ GET    /api/v1/probes/<pid>/resolution?kernel_id=demo-a
 2. **成员裁剪**：每个保留 STRUCT/UNION 只输出路径实际使用的成员，以及穿透
    匿名容器所需的匿名成员；成员的 12 字节记录中 `offset` 编码**原样复制**
    （位域打包值不变），类型 `size` 原样保留 → 原始偏移与容器大小不变。
-3. **FWD 改写**：保留的 PTR 若指向“未被遍历”的具名 STRUCT/UNION/FWD
-   （典型：路径以该 PTR 为末级，如 `.bpf_ctx`、`.mm->pgd` 的 `pgd` 指针），
-   则为其生成按 `(名称, struct/union)` 去重的 FWD 记录，PTR 改指新 FWD；
-   完整目标结构及其无关成员/类型删除。指向标量（`int *`）的 PTR 则保留标量
-   闭包；`PTR→0`（`void *`）保持合法。
+3. **FWD 改写 / 复用已遍历复合体**：保留的 PTR 若指向“未被遍历”的具名
+   STRUCT/UNION/FWD（典型：路径以该 PTR 为末级，如 `.bpf_ctx`、`.mm->pgd`
+   的 `pgd` 指针），则为其生成按 `(名称, struct/union)` 去重的 FWD 记录，
+   PTR 改指新 FWD；完整目标结构及其无关成员/类型删除。若同名复合体已被
+   其它 access 遍历并保留为真实 STRUCT/UNION，则该 PTR **复用它**（保留其
+   `CONST/VOLATILE/TYPEDEF` 修饰链），绝不会再输出同名 FWD。指向标量
+   （`int *`）的 PTR 则保留标量闭包；`PTR→0`（`void *`）保持合法。
+   匿名成员若经由修饰/typedef 指向复合体，其直接类型与修饰链一并保留，避免
+   “路径可解析但导出重映射失败”。
 4. **删除无关项**：未触及类型（如样本里的 `zz_unrelated_marker`、
    `zz_secret_int`）不进入输出；字符串表按新引用重建并去重，首字节 NUL。
 5. **规范布局**：24B 头 + 类型节（`type_off=0`）+ 字符串节
@@ -360,16 +376,28 @@ GET    /api/v1/probes/<pid>/resolution?kernel_id=demo-a
 - **内存**：上传在 HTTP 层以 1 MiB 块流式写入 `data/tmp` 临时文件；解析使用
   `os.pread` 文件源（不 mmap、不把包读成 `bytes`），类型索引仅用
   `array('I')`/`bytearray` 紧凑表（每类型约 20B），成员数组批量读取、即用即弃。
-  验收中对**恰好 32 MiB** 的 `valid_32mb.btf`（107,546 个 STRUCT × 12 成员）
-  实测服务进程 `RssAnon` 增幅 **≈0.1 MB（< 16 MiB 阈值）**，校验耗时约 8.5s。
+  根复合名查找走**紧凑 CRC32 复合名索引**（两个 `array('I')`，每复合体 8B），
+  不再构建 `dict[str, …]` 的十万级解码字符串表；名字 memo 缓存设有上限，
+  超出后回落到文件源按需读取。验收中对**恰好 32 MiB** 的 `valid_32mb.btf`
+  （107,546 个 STRUCT × 12 成员）实测 `RssAnon` 增幅 **≈0.1 MB**。
+  另对**同尺寸、17.6 万个异名复合体**的大包全链路实测：核验、解析、绑定、
+  `fixture_id`、流式 `/trim` 与导出各阶段 `RssAnon` 增量均 **< 16 MiB**
+  （解析≈5 MB、/trim≈1–5 MB、导出≈0.7 MB）。
+- **原子多内核绑定 / 并发删内核**：解析在状态锁之外对每个内核逐一进行；提交时
+  在**同一把锁**内复核这些内核仍然存在且 `sha256` 与解析时快照一致——任一内核
+  在解析与提交之间被删除或替换，整单拒绝（`404`/`422`），**绝不留残缺或悬空
+  绑定**；`delete_kernel` 在锁内一并删除 blob，避免“元数据还在、blob 已消失”
+  的竞态。并发压测（200 轮 bind vs delete）零悬空绑定。
 - **慢下载不挡清理**：导出/原始下载在请求线程分块写响应，**不持有状态锁**；
   状态变更锁只保护 JSON 元数据的短临界区与原子替换。验收中以只读 64KiB 后
   停滞的 32MiB 下载制造 TCP 背压，并发删除一个无关探针，DELETE 在 1s 内返回
   200（阈值 5s）。Linux 下删除已打开的 blob 不影响进行中的下载（unlink 语义）。
+  缺失 blob 的 `/raw`、`/export` 在路由层先校验内核存在，返回 404 而非 500。
 - **进程存活**：`ThreadingHTTPServer(daemon_threads=True)`；分发层捕获
   `BtfError/PathError/AdmissionError/BindingRejected/BoundError/KeyError/
   ValueError/.../Exception`，坏输入（空体、截断、随机字节、错误 JSON、
-  超长等）只产生结构化 4xx/5xx，验收洪水后 `/healthz` 仍 200。
+  超长等）只产生结构化 4xx/5xx，验收洪水后 `/healthz` 仍 200。`/trim` 对
+  坏包返回 **422 + 字节偏移 + 原因码**，绝不 500、绝不改动输入字节。
 - **原数据不变**：核验/解析/导出均只读源；样本库与内核 blob 落盘后不被原地
   修改，验收对样本文件做核验前后字节比对、对库下载做 sha256 比对。
 - **持久化**：`state.json` 与 `library/index.json` 均“写临时文件 +
@@ -397,8 +425,8 @@ python -m btfplatform.cli serve --port 8080 [--seed]
 ## 8. 测试
 
 ```bash
-PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py' -v   # 38 tests
-python3 scripts/acceptance.py                                          # 116 E2E checks
+PYTHONPATH=. python3 -m unittest discover -s tests -p 'test_*.py' -v   # 44 tests
+python3 scripts/acceptance.py                                          # 124 E2E checks
 bash scripts/acceptance.sh                                             # 样本+单测+E2E 全流程
 ```
 

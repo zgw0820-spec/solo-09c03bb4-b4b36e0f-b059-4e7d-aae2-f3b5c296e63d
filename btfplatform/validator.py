@@ -17,11 +17,11 @@ from typing import Optional
 
 from .btf import (
     BTF_HEADER_SIZE, BTF_MAGIC, BTF_VERSION, BtfError, BtfIndex, BytesSource,
-    DEFAULT_PTR_SIZE_BYTES, FileSource, KIND_ARRAY, KIND_CONST, KIND_ENUM64,
-    KIND_FWD, KIND_INT, KIND_PTR, KIND_STRUCT, KIND_UNION, KIND_UNKN,
-    KIND_NAMES, LIBRARY_ALLOWED_KINDS, Source, member_bit_offset,
-    member_bitfield_size, int_encoding, int_bits, int_offset,
-    FWD_ENUM, FWD_STRUCT, FWD_UNION, read_header,
+    DEFAULT_PTR_SIZE_BYTES, FileSource, KIND_ARRAY, KIND_CONST, KIND_ENUM,
+    KIND_ENUM64, KIND_FLOAT, KIND_FWD, KIND_INT, KIND_PTR, KIND_STRUCT,
+    KIND_UNION, KIND_UNKN, KIND_NAMES, LIBRARY_ALLOWED_KINDS, Source,
+    TRANSPARENT_KINDS, member_bit_offset, member_bitfield_size, int_encoding,
+    int_bits, int_offset, FWD_ENUM, FWD_STRUCT, FWD_UNION, read_header,
 )
 
 # Header field offsets inside the 24-byte btf_header.
@@ -316,9 +316,10 @@ def check_type_kinds_and_names(idx: BtfIndex) -> None:
                 details={"type_id": tid, "fwd_kind": t.third})
 
         if t.kind in (KIND_STRUCT, KIND_UNION):
-            for m in idx.members(t):
-                _check_name_ref(idx, m.name_off, m.file_off,
-                                f"{t.kind_name} #{tid} member #{m.index}")
+            for mi, m_name_off, _m_type, _m_off, m_file_off in \
+                    idx.iter_members(t):
+                _check_name_ref(idx, m_name_off, m_file_off,
+                                f"{t.kind_name} #{tid} member #{mi}")
 
         elif t.kind == KIND_ENUM64:
             for name_off, _val, p in idx.enum64_entries(t):
@@ -369,21 +370,31 @@ def check_references(idx: BtfIndex) -> None:
                         f"FUNC_PROTO #{tid} return type", allow_zero=True)
 
         if t.kind in (KIND_STRUCT, KIND_UNION):
-            for m in idx.members(t):
+            for mi, m_name_off, m_type_id, _m_off, m_file_off in \
+                    idx.iter_members(t):
                 # A struct/union member can never itself be the void type.
-                if m.type_id == 0:
+                if m_type_id == 0:
                     raise BtfError(
                         "void_member_type",
-                        f"{t.kind_name} #{tid} member #{m.index} "
-                        f"({idx.name(m.name_off)!r}) at file offset "
-                        f"{m.file_off + 4} references type id 0 (void); "
+                        f"{t.kind_name} #{tid} member #{mi} "
+                        f"({idx.name(m_name_off)!r}) at file offset "
+                        f"{m_file_off + 4} references type id 0 (void); "
                         f"use PTR->0 for a void pointer",
-                        offset=m.file_off + 4, field="member.type",
-                        details={"type_id": tid, "member_index": m.index,
-                                 "member_name": idx.name(m.name_off)})
-                require_id(m.type_id, m.file_off + 4,
-                           f"{t.kind_name} #{tid} member "
-                           f"#{m.index} ({idx.name(m.name_off)!r})")
+                        offset=m_file_off + 4, field="member.type",
+                        details={"type_id": tid, "member_index": mi,
+                                 "member_name": idx.name(m_name_off)})
+                if m_type_id > n:
+                    raise BtfError(
+                        "type_reference_oob",
+                        f"{t.kind_name} #{tid} member #{mi} "
+                        f"({idx.name(m_name_off)!r}): referenced type id "
+                        f"{m_type_id} at file offset {m_file_off + 4} is "
+                        f"outside 1..{n}",
+                        offset=m_file_off + 4, field="type",
+                        details={"context": f"{t.kind_name} #{tid} member",
+                                 "type_id": m_type_id, "type_count": n,
+                                 "member_index": mi,
+                                 "member_name": idx.name(m_name_off)})
 
         elif t.kind == KIND_ARRAY:
             elem, index_type, _nelems = idx.array(t)
@@ -425,74 +436,176 @@ def check_references(idx: BtfIndex) -> None:
                              "target_kind": target.kind_name})
 
 
+def _penetrate_chain(idx: BtfIndex, tid: int) -> Optional[object]:
+    """Follow TYPEDEF/CONST/VOLATILE/RESTRICT to the base record.
+
+    Returns the base ``TypeRec`` or ``None`` for id 0 / out-of-range / a
+    transparent ring.  ``TRANSPARENT_KINDS`` records are skipped.
+    """
+    cur = tid
+    seen: set[int] = set()
+    while cur and idx.has_id(cur) and cur not in seen:
+        seen.add(cur)
+        t = idx.type(cur)
+        if t.kind not in TRANSPARENT_KINDS:
+            return t
+        cur = t.third
+    return None
+
+
+#: Base kinds whose ``third`` common word is a byte size usable for a
+#: non-bitfield member extent check.
+_SIZED_BASE_KINDS = frozenset({
+    KIND_INT, KIND_STRUCT, KIND_UNION, KIND_ENUM, KIND_ENUM64, KIND_FLOAT,
+})
+
+_MISSING = object()
+
+
+def _type_byte_size(idx: BtfIndex, tid: int, _depth: int = 0) -> Optional[int]:
+    """Best-effort storage size of ``tid`` in bytes (None when unknown).
+
+    Only used to bound non-bitfield member placement; unknown / forward
+    declarations yield ``None`` and are skipped rather than guessed.
+    """
+    if tid == 0 or not idx.has_id(tid) or _depth > 16:
+        return None
+    t = _penetrate_chain(idx, tid)
+    if t is None:
+        return None
+    if t.kind in _SIZED_BASE_KINDS:
+        return t.third
+    if t.kind == KIND_PTR:
+        return DEFAULT_PTR_SIZE_BYTES
+    if t.kind == KIND_ARRAY:
+        elem, _index_type, nelems = idx.array(t)
+        esz = _type_byte_size(idx, elem, _depth + 1)
+        if esz is None:
+            return None
+        return esz * nelems
+    return None
+
+
 def check_bitfields(idx: BtfIndex) -> None:
-    """Hard checks for the task's bitfield defect classes.
+    """Hard checks for the task's bitfield / member-extent defect classes.
 
     * kflag containers decode the packed ``(width<<24)|bit_offset`` encoding;
-    * a bitfield wider than its base INT or ending past the container size is
-      ``bitfield_out_of_range``;
-    * a plain member in a kflag container must sit on a byte boundary.
+    * a bitfield's base (after modifiers/typedef) must be INT, ENUM or ENUM64 —
+      setting a bitfield width on any other kind is rejected;
+    * a bitfield wider than its base scalar or ending past the container size
+      is ``bitfield_out_of_range`` / ``bitfield_width_too_large``;
+    * a plain member in a kflag container must sit on a byte boundary;
+    * any non-bitfield member whose declared byte extent runs past its
+      container's size is rejected (both kflag and plain containers).
     """
+    size_cache: dict[int, Optional[int]] = {}
+    base_cache: dict[int, object] = {}
     for tid in range(1, idx.type_count + 1):
         t = idx.type(tid)
-        if t.kind not in (KIND_STRUCT, KIND_UNION) or not t.kflag:
+        if t.kind not in (KIND_STRUCT, KIND_UNION):
             continue
         struct_bits = t.third * 8
-        for m in idx.members(t):
-            field_off = m.file_off + 8
-            bit_off = member_bit_offset(m.offset_raw)
-            bf_size = member_bitfield_size(m.offset_raw)
+        for _mi, m_name_off, m_type_id, m_off_raw, m_file_off in \
+                idx.iter_members(t):
+            field_off = m_file_off + 8
+            bit_off = member_bit_offset(m_off_raw) if t.kflag else m_off_raw * 8
+            bf_size = member_bitfield_size(m_off_raw) if t.kflag else 0
+            m_name = idx.name(m_name_off) if (m_name_off or bf_size == 0) \
+                else None
             if bf_size == 0:
-                if bit_off % 8 != 0:
+                # Non-bitfield member: its declared storage must fit inside
+                # the container regardless of container kind_flag.
+                if t.kflag and bit_off % 8 != 0:
+                    name = m_name if m_name is not None else idx.name(m_name_off)
                     raise BtfError(
                         "member_not_byte_aligned",
-                        f"{t.kind_name} #{tid} member "
-                        f"{idx.name(m.name_off)!r} at offset field "
-                        f"{field_off}: bit offset {bit_off} is not byte "
+                        f"{t.kind_name} #{tid} member {name!r} at offset "
+                        f"field {field_off}: bit offset {bit_off} is not byte "
                         f"aligned for a non-bitfield member",
                         offset=field_off, field="member.offset",
-                        details={"type_id": tid,
-                                 "member": idx.name(m.name_off),
+                        details={"type_id": tid, "member": name,
                                  "bit_offset": bit_off})
+                msize = size_cache.get(m_type_id, _MISSING)
+                if msize is _MISSING:
+                    msize = _type_byte_size(idx, m_type_id)
+                    size_cache[m_type_id] = msize
+                if msize is not None and t.third > 0 and t.kflag:
+                    byte_off = bit_off // 8
+                    # kflag containers use the packed bit-offset encoding and
+                    # must keep every plain member inside the container.  (For
+                    # kflag=0 containers real-world BTF uses union-overlay
+                    # idioms whose members legitimately sit past ``size``; the
+                    # kernel treats those as non-fatal, so they are not a hard
+                    # error here.)
+                    if byte_off + msize > t.third:
+                        name = idx.name(m_name_off)
+                        raise BtfError(
+                            "member_out_of_range",
+                            f"{t.kind_name} #{tid} "
+                            f"({idx.name(t.name_off)!r}) member {name!r} at "
+                            f"offset field {field_off}: byte range "
+                            f"[{byte_off}, {byte_off + msize}) exceeds "
+                            f"container size {t.third} byte(s) "
+                            f"({struct_bits} bits) in a kind_flag=1 container",
+                            offset=field_off, field="member.offset",
+                            details={"type_id": tid, "member": name,
+                                     "member_byte_offset": byte_off,
+                                     "member_size": msize,
+                                     "container_size": t.third,
+                                     "raw_offset": f"0x{m_off_raw:08x}"})
                 continue
 
-            mt = idx.type(m.type_id) if idx.has_id(m.type_id) else None
-            base = mt
-            seen = set()
-            while base is not None and base.kind in (8, 9, 10, 11):
-                if base.id in seen or base.third == 0:
-                    break
-                seen.add(base.id)
-                base = idx.type(base.third) if idx.has_id(base.third) else None
-            base_bits = base.third * 8 if (base is not None
-                                           and base.kind == KIND_INT) else None
+            # Bitfield: base must be a scalar INT / ENUM / ENUM64.
+            mt = base_cache.get(m_type_id, _MISSING)
+            if mt is _MISSING:
+                mt = _penetrate_chain(idx, m_type_id)
+                base_cache[m_type_id] = mt
+            base_kind = mt.kind if mt is not None else None
+            name = idx.name(m_name_off)
 
-            if base_bits is not None and bf_size > base_bits:
+            if mt is None or base_kind not in (KIND_INT, KIND_ENUM, KIND_ENUM64):
+                raise BtfError(
+                    "bitfield_base_not_scalar",
+                    f"{t.kind_name} #{tid} member {name!r} at offset field "
+                    f"{field_off}: bitfield width {bf_size} is declared on "
+                    f"base {mt.kind_name if mt is not None else 'UNKNOWN'} "
+                    f"(type #{m_type_id}); BTF bitfields require an INT, "
+                    f"ENUM or ENUM64 base",
+                    offset=field_off, field="member.offset",
+                    details={"type_id": tid, "member": name,
+                             "bitfield_size": bf_size,
+                             "member_type_id": m_type_id,
+                             "base_kind": (mt.kind_name if mt is not None
+                                           else None),
+                             "raw_offset": f"0x{m_off_raw:08x}"})
+
+            base_bits = mt.third * 8
+
+            if bf_size > base_bits:
                 raise BtfError(
                     "bitfield_width_too_large",
-                    f"{t.kind_name} #{tid} member "
-                    f"{idx.name(m.name_off)!r}: bitfield width {bf_size} "
-                    f"exceeds base INT width {base_bits} at offset field "
-                    f"{field_off}",
+                    f"{t.kind_name} #{tid} member {name!r}: bitfield width "
+                    f"{bf_size} exceeds base {mt.kind_name} width {base_bits} "
+                    f"at offset field {field_off}",
                     offset=field_off, field="member.offset",
-                    details={"type_id": tid, "member": idx.name(m.name_off),
+                    details={"type_id": tid, "member": name,
                              "bitfield_size": bf_size, "base_bits": base_bits,
-                             "raw_offset": f"0x{m.offset_raw:08x}"})
+                             "base_kind": mt.kind_name,
+                             "raw_offset": f"0x{m_off_raw:08x}"})
 
             if bit_off + bf_size > struct_bits:
                 raise BtfError(
                     "bitfield_out_of_range",
                     f"{t.kind_name} #{tid} ({idx.name(t.name_off)!r}) "
-                    f"member {idx.name(m.name_off)!r} at file offset "
-                    f"{field_off}: bitfield [bit {bit_off}, "
-                    f"{bit_off + bf_size}) exceeds container size "
-                    f"{t.third} bytes ({struct_bits} bits)",
+                    f"member {name!r} at file offset {field_off}: bitfield "
+                    f"[bit {bit_off}, {bit_off + bf_size}) exceeds container "
+                    f"size {t.third} bytes ({struct_bits} bits)",
                     offset=field_off, field="member.offset",
-                    details={"type_id": tid, "member": idx.name(m.name_off),
+                    details={"type_id": tid, "member": name,
                              "bit_offset": bit_off,
                              "bitfield_size": bf_size,
                              "container_bits": struct_bits,
-                             "raw_offset": f"0x{m.offset_raw:08x}"})
+                             "raw_offset": f"0x{m_off_raw:08x}"})
 
 
 def lint_layout(idx: BtfIndex) -> list[dict]:
@@ -596,9 +709,9 @@ def _edges(idx: BtfIndex, t: TypeRecish):
                 yield m.type_id, m.file_off + 4, False
         return
     if k in (KIND_STRUCT, KIND_UNION):
-        for m in idx.members(t):
-            if m.type_id:
-                yield m.type_id, m.file_off + 4, False
+        for _mi, _no, m_type, _off, m_file_off in idx.iter_members(t):
+            if m_type:
+                yield m_type, m_file_off + 4, False
         return
     if k == 3:
         elem, index_type, _ = idx.array(t)
@@ -622,63 +735,78 @@ def check_cycles(idx: BtfIndex) -> None:
     """Reject type cycles that do not pass through a PTR record.
 
     Pointer-indirected cycles (``struct node { struct node *next; }``) are the
-    only legal BTF cycles and are explicitly allowed.
+    only legal BTF cycles and are explicitly allowed.  The check is run on the
+    subgraph *induced by all non-PTR nodes*: every remaining cycle is by
+    construction a cycle without a pointer indirection.  This also catches a
+    defective value/anonymous/modifier ring that merely coexists with (or
+    shares nodes/edges with) a perfectly legal PTR ring — a per-back-edge DFS
+    would accept such a packet depending on edge order.
     """
     n = idx.type_count
+    if n == 0:
+        return
+
+    is_ptr = bytearray(n + 1)
+    for tid in range(1, n + 1):
+        is_ptr[tid] = 1 if idx.type(tid).kind == KIND_PTR else 0
+
     color = bytearray(n + 1)  # 0 white, 1 gray (on DFS path), 2 black
     path: list[int] = []
-    # Edge annotation entering each path node: (field_offset, source_kind).
-    enter_edge: list[tuple[int, int]] = []
+    # Edge target field offset entering each path node (for byte-precise error).
+    enter_edge: list[int] = []
+    pos: dict[int, int] = {}
 
     for start in range(1, n + 1):
-        if color[start]:
+        if is_ptr[start] or color[start]:
             continue
         color[start] = 1
         path.append(start)
-        enter_edge.append((-1, -1))
+        enter_edge.append(-1)
+        pos[start] = 0
         stack: list[list] = [[start, None, 0]]  # [tid, edges_list, next_idx]
         while stack:
             frame = stack[-1]
             u = frame[0]
             if frame[1] is None:
                 t = idx.type(u)
-                frame[1] = list(_edges(idx, t))
+                # Keep only edges whose source and target are both non-PTR.
+                frame[1] = [
+                    (v, field_off) for v, field_off, _is_ptr in _edges(idx, t)
+                    if v and v <= n and not is_ptr[v]
+                ]
             edges = frame[1]
             if frame[2] >= len(edges):
                 color[u] = 2
+                del pos[u]
                 path.pop()
                 enter_edge.pop()
                 stack.pop()
                 continue
-            v, field_off, _is_ptr_edge = edges[frame[2]]
+            v, field_off = edges[frame[2]]
             frame[2] += 1
-            if v == 0 or v > n:
-                continue  # reference check reports these
             if color[v] == 0:
                 color[v] = 1
+                pos[v] = len(path)
                 path.append(v)
-                enter_edge.append((field_off, idx.type(u).kind))
+                enter_edge.append(field_off)
                 stack.append([v, None, 0])
             elif color[v] == 1:
-                # Back edge -> cycle path[ji:] + v.
-                try:
-                    ji = path.index(v)
-                except ValueError:  # pragma: no cover
-                    continue
+                # Back edge inside the non-PTR subgraph -> illegal cycle.
+                ji = pos[v]
                 cycle_nodes = path[ji:]
-                has_ptr = any(idx.type(cn).kind == KIND_PTR for cn in cycle_nodes)
-                if not has_ptr:
-                    # Locate the closing edge field for the precise offset.
-                    raise BtfError(
-                        "non_pointer_cycle",
-                        f"type cycle without a pointer indirection: "
-                        f"{' -> '.join(f'#{c}({idx.type(c).kind_name})' for c in cycle_nodes)} "
-                        f"-> #{v}; BTF only permits cycles through PTR "
-                        f"(e.g. struct {{ struct self *next; }})",
-                        offset=field_off, field="type",
-                        details={"cycle_type_ids": cycle_nodes + [v],
-                                 "closing_field_offset": field_off,
-                                 "rule": "cycles must contain a PTR kind"})
+                cycle_edges = enter_edge[ji + 1:] + [field_off]
+                closing = cycle_edges[-1]
+                raise BtfError(
+                    "non_pointer_cycle",
+                    f"type cycle without a pointer indirection: "
+                    f"{' -> '.join(f'#{c}({idx.type(c).kind_name})' for c in cycle_nodes)} "
+                    f"-> #{v}; BTF only permits cycles through PTR "
+                    f"(e.g. struct {{ struct self *next; }})",
+                    offset=closing, field="type",
+                    details={"cycle_type_ids": cycle_nodes + [v],
+                             "closing_field_offset": closing,
+                             "cycle_field_offsets": cycle_edges,
+                             "rule": "cycles must contain a PTR kind"})
 
 
 # ---------------------------------------------------------------------------

@@ -180,51 +180,64 @@ class PlatformStore:
             if kid in self._state["kernels"]:
                 raise ValueError(f"kernel id already exists: {kid}")
 
-        # Obtain / validate the BTF outside the state lock.
+        # Obtain / validate the BTF outside the state lock, writing to a
+        # private staging file.  The staged blob is atomically renamed into
+        # place only after the id is claimed under the lock, so a concurrent
+        # registrar can never leave a kernel entry pointing at a blob another
+        # request will delete.
         import shutil
         blob = self.kernel_blob_path(kid)
+        stage = self.kernel_dir / f".stage-{kid}-{uuid.uuid4().hex}.btf"
         source_label = "upload"
-        if fixture_id:
-            src_path = self.library.fixture_path(fixture_id)
-            with open_validated_index(str(src_path)) as idx:
-                kind_counts = idx.kind_counts()
-                type_count = idx.type_count
-            size = src_path.stat().st_size
-            sha = sha256_file(str(src_path))
-            shutil.copyfile(src_path, blob)
-            source_label = "fixture:" + fixture_id
-        elif library_sample_id:
-            src_path = self.library.sample_blob_path(library_sample_id)
-            with open_validated_index(str(src_path)) as idx:
-                kind_counts = idx.kind_counts()
-                type_count = idx.type_count
-            size = src_path.stat().st_size
-            sha = sha256_file(str(src_path))
-            shutil.copyfile(src_path, blob)
-            source_label = "library:" + library_sample_id
-        elif spool_path:
-            with open_validated_index(spool_path) as idx:
-                kind_counts = idx.kind_counts()
-                type_count = idx.type_count
-            size = os.path.getsize(spool_path)
-            sha = sha256_file(spool_path)
-            os.replace(spool_path, blob)
-            source_label = "upload-spool"
-        elif data is not None:
-            src = BytesSource(data)
+        try:
+            if fixture_id:
+                src_path = self.library.fixture_path(fixture_id)
+                with open_validated_index(str(src_path)) as idx:
+                    kind_counts = idx.kind_counts()
+                    type_count = idx.type_count
+                size = src_path.stat().st_size
+                sha = sha256_file(str(src_path))
+                shutil.copyfile(src_path, stage)
+                source_label = "fixture:" + fixture_id
+            elif library_sample_id:
+                src_path = self.library.sample_blob_path(library_sample_id)
+                with open_validated_index(str(src_path)) as idx:
+                    kind_counts = idx.kind_counts()
+                    type_count = idx.type_count
+                size = src_path.stat().st_size
+                sha = sha256_file(str(src_path))
+                shutil.copyfile(src_path, stage)
+                source_label = "library:" + library_sample_id
+            elif spool_path:
+                with open_validated_index(spool_path) as idx:
+                    kind_counts = idx.kind_counts()
+                    type_count = idx.type_count
+                size = os.path.getsize(spool_path)
+                sha = sha256_file(spool_path)
+                os.replace(spool_path, stage)
+                source_label = "upload-spool"
+            elif data is not None:
+                src = BytesSource(data)
+                try:
+                    idx, _w = validate_source(src)
+                    kind_counts = idx.kind_counts()
+                    type_count = idx.type_count
+                finally:
+                    src.close()
+                size = len(data)
+                sha = sha256_bytes(data)
+                with open(stage, "wb") as f:
+                    f.write(data)
+            else:
+                raise ValueError(
+                    "one of data/spool_path/fixture_id/library_sample_id "
+                    "required")
+        except Exception:
             try:
-                idx, _w = validate_source(src)
-                kind_counts = idx.kind_counts()
-                type_count = idx.type_count
-            finally:
-                src.close()
-            size = len(data)
-            sha = sha256_bytes(data)
-            with open(blob, "wb") as f:
-                f.write(data)
-        else:
-            raise ValueError(
-                "one of data/spool_path/fixture_id/library_sample_id required")
+                os.unlink(stage)
+            except OSError:
+                pass
+            raise
 
         meta = {
             "id": kid, "name": name or kid, "version": version, "note": note,
@@ -236,10 +249,12 @@ class PlatformStore:
             # Re-check under lock: another request may have taken the id.
             if kid in self._state["kernels"]:
                 try:
-                    blob.unlink()
+                    os.unlink(stage)
                 except OSError:
                     pass
                 raise ValueError(f"kernel id already exists: {kid}")
+            # Claim the id and publish the blob together, under the lock.
+            os.replace(stage, blob)
             self._state["kernels"][kid] = meta
             self._persist_locked()
         return dict(meta)
@@ -257,14 +272,17 @@ class PlatformStore:
                     f"unbind before deletion",
                     resource="kernel", resource_id=kid,
                     blockers=[{"probe_id": p} for p in probes])
+            # Unlink the blob while holding the state lock so no binding commit
+            # can observe a kernel whose blob has already vanished (or vice
+            # versa: a commit re-checks membership under this same lock).
+            blob = self.kernel_blob_path(kid)
             del self._state["kernels"][kid]
             self._persist_locked()
-        try:
-            p = self.kernel_blob_path(kid)
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
+            try:
+                if blob.exists():
+                    blob.unlink()
+            except OSError:
+                pass
         return {"deleted": kid}
 
     # -- probes --------------------------------------------------------------
@@ -301,22 +319,45 @@ class PlatformStore:
         pid = new_id("prb")
         # Validate the whole binding order atomically before persisting.
         bind_info = None
+        unique: list[str] = []
+        resolved_sha: dict[str, Optional[str]] = {}
         if kernel_ids:
-            bind_info = self._bind_atomic(pid, kernel_ids, acc, commit=False)
+            unique = list(dict.fromkeys(kernel_ids))
+            with self._lock:
+                missing = [k for k in unique
+                           if k not in self._state["kernels"]]
+            if missing:
+                raise KeyError(f"kernel(s) not found: {missing}")
+            resolved_sha = {k: self._kernel_sha(k) for k in unique}
+            # Resolve against every kernel outside the lock; a failure rejects
+            # the whole order and the probe is never written.
+            resolutions: dict[str, list[dict]] = {}
+            for kid in unique:
+                rps = self._resolve_accesses(kid, acc)
+                resolutions[kid] = [rp.to_dict() for rp in rps]
+            bind_info = {"probe_id": pid, "kernel_ids": unique,
+                         "added": unique, "resolutions": resolutions}
         meta = {
             "id": pid, "name": name or pid, "description": description,
             "accesses": acc, "created_at": time.time(),
         }
         with self._lock:
+            # Re-check the target kernels under the commit lock: a concurrent
+            # delete must not leave a probe bound to a missing kernel.
+            if unique:
+                gone = [k for k in unique if k not in self._state["kernels"]]
+                if gone:
+                    raise KeyError(f"kernel(s) not found: {gone}")
+                for k in unique:
+                    if resolved_sha.get(k) != \
+                            self._state["kernels"][k].get("sha256"):
+                        raise KeyError(
+                            f"kernel {k} changed during binding; retry")
             self._state["probes"][pid] = meta
-            if kernel_ids:
-                for kid in dict.fromkeys(kernel_ids):
-                    if kid in self._state["kernels"] and not any(
-                            b["probe_id"] == pid and b["kernel_id"] == kid
-                            for b in self._state["bindings"]):
-                        self._state["bindings"].append(
-                            {"probe_id": pid, "kernel_id": kid,
-                             "created_at": time.time()})
+            for kid in unique:
+                self._state["bindings"].append(
+                    {"probe_id": pid, "kernel_id": kid,
+                     "created_at": time.time()})
             self._persist_locked()
         return self.get_probe(pid), bind_info
 
@@ -346,6 +387,11 @@ class PlatformStore:
                     d["kernel_id"] = kid
                 raise BindingRejected(e.errors)
 
+    def _kernel_sha(self, kid: str) -> Optional[str]:
+        with self._lock:
+            k = self._state["kernels"].get(kid)
+            return k.get("sha256") if k else None
+
     def _bind_atomic(self, pid: str, kernel_ids: list[str],
                      accesses: list[dict], *, commit: bool) -> dict:
         if not kernel_ids:
@@ -355,29 +401,46 @@ class PlatformStore:
             missing = [k for k in unique if k not in self._state["kernels"]]
         if missing:
             raise KeyError(f"kernel(s) not found: {missing}")
+        # Snapshot the blob identity we are about to resolve against.  The
+        # commit below compares this snapshot: if any kernel was deleted or
+        # replaced meanwhile the whole order is rejected atomically.
+        resolved_sha = {k: self._kernel_sha(k) for k in unique}
         # Resolve against every kernel first; any failure rejects the whole
-        # multi-kernel order without touching bindings.
+        # multi-kernel order without touching bindings.  Resolution runs with
+        # the state lock released so concurrent delete is never blocked.
         resolutions: dict[str, list[dict]] = {}
         for kid in unique:
             rps = self._resolve_accesses(kid, accesses)
             resolutions[kid] = [rp.to_dict() for rp in rps]
-        if commit:
-            with self._lock:
-                if pid not in self._state["probes"]:
-                    raise KeyError(f"probe not found: {pid}")
-                added = []
-                for kid in unique:
-                    exists = any(b["probe_id"] == pid and b["kernel_id"] == kid
-                                 for b in self._state["bindings"])
-                    if not exists:
-                        self._state["bindings"].append(
-                            {"probe_id": pid, "kernel_id": kid,
-                             "created_at": time.time()})
-                        added.append(kid)
-                self._persist_locked()
-            return {"probe_id": pid, "kernel_ids": unique, "added": added,
+        if not commit:
+            return {"probe_id": pid, "kernel_ids": unique, "added": unique,
                     "resolutions": resolutions}
-        return {"probe_id": pid, "kernel_ids": unique, "added": unique,
+
+        # Commit under the single state lock: re-validate every kernel still
+        # exists and still carries the exact blob we resolved against.  A
+        # kernel deleted (or replaced) between resolution and commit aborts
+        # the whole order, leaving no partial / dangling bindings.
+        with self._lock:
+            if pid not in self._state["probes"]:
+                raise KeyError(f"probe not found: {pid}")
+            gone = [k for k in unique if k not in self._state["kernels"]]
+            if gone:
+                raise KeyError(f"kernel(s) not found: {gone}")
+            for k in unique:
+                if resolved_sha.get(k) != self._state["kernels"][k].get("sha256"):
+                    raise KeyError(
+                        f"kernel {k} changed during binding; retry the order")
+            added = []
+            for kid in unique:
+                exists = any(b["probe_id"] == pid and b["kernel_id"] == kid
+                             for b in self._state["bindings"])
+                if not exists:
+                    self._state["bindings"].append(
+                        {"probe_id": pid, "kernel_id": kid,
+                         "created_at": time.time()})
+                    added.append(kid)
+            self._persist_locked()
+        return {"probe_id": pid, "kernel_ids": unique, "added": added,
                 "resolutions": resolutions}
 
     def bind_probe(self, pid: str, kernel_ids: list[str]) -> dict:

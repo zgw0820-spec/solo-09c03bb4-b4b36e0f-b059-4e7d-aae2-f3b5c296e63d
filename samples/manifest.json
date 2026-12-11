@@ -86,6 +86,47 @@
       }
     },
     {
+      "id": "valid_anon_modifier",
+      "file": "valid_anon_modifier.btf",
+      "category": "probe-scenario",
+      "verdict": "valid",
+      "size": 119,
+      "sha256": "7a85ce159ab91ddb597b4e0120fa11ee51482c463e75d8e6eb8c8de0b9a04cbb",
+      "description": "Anonymous member whose type is a CONST-modified inner STRUCT (resolution + export modifier chain).",
+      "library_allowed": true,
+      "expect": {
+        "code": null,
+        "offset": null
+      },
+      "type_count": 4,
+      "kind_counts": {
+        "CONST": 1,
+        "INT": 1,
+        "STRUCT": 2
+      }
+    },
+    {
+      "id": "valid_shared_ptr_target",
+      "file": "valid_shared_ptr_target.btf",
+      "category": "probe-scenario",
+      "verdict": "valid",
+      "size": 159,
+      "sha256": "5de5c497cd9f81759e13cce14b51bda8758c3f3ca588c8a663147736fbfa91d5",
+      "description": "Two PTRs to one named struct (const-wrapped vs direct); export must not emit a duplicate FWD.",
+      "library_allowed": true,
+      "expect": {
+        "code": null,
+        "offset": null
+      },
+      "type_count": 6,
+      "kind_counts": {
+        "CONST": 1,
+        "INT": 1,
+        "PTR": 2,
+        "STRUCT": 2
+      }
+    },
+    {
       "id": "valid_probe_demo_a",
       "file": "valid_probe_demo_a.btf",
       "category": "probe-scenario",
@@ -432,6 +473,60 @@
       "observed": {
         "code": "member_truncated",
         "offset": 64
+      }
+    },
+    {
+      "id": "bad_cycle_with_ptr",
+      "file": "bad_cycle_with_ptr.btf",
+      "category": "non-pointer-cycle",
+      "verdict": "invalid",
+      "size": 133,
+      "sha256": "f9332b414192e05c79bfbaab9427b557ceec31ea3c4d389823efb691a0d1a41e",
+      "description": "A legal PTR ring coexists with an anonymous value ring (outer.anon.self -> outer); the value ring is rejected even though a PTR edge exists in the same packet.",
+      "library_allowed": false,
+      "expect": {
+        "code": "non_pointer_cycle",
+        "offset": 104
+      },
+      "observed": {
+        "code": "non_pointer_cycle",
+        "offset": 104
+      }
+    },
+    {
+      "id": "bad_bitfield_base",
+      "file": "bad_bitfield_base.btf",
+      "category": "bitfield-oob",
+      "verdict": "invalid",
+      "size": 99,
+      "sha256": "c3d63817c616c1d37e94019b908de81faa7e69c9f674fb1a28e27bab1060ab2c",
+      "description": "kind_flag=1 STRUCT sets a bitfield width on a PTR base; widths are only legal on INT/ENUM/ENUM64.",
+      "library_allowed": false,
+      "expect": {
+        "code": "bitfield_base_not_scalar",
+        "offset": 72
+      },
+      "observed": {
+        "code": "bitfield_base_not_scalar",
+        "offset": 72
+      }
+    },
+    {
+      "id": "bad_kflag_member_size",
+      "file": "bad_kflag_member_size.btf",
+      "category": "bitfield-oob",
+      "verdict": "invalid",
+      "size": 93,
+      "sha256": "a88957892cfe9f236638788cf5f85e8f6daffeff0cfefc2c60ccfc30fdf8ed17",
+      "description": "kind_flag=1 STRUCT with a byte-aligned non-bitfield member whose 4-byte extent [8,12) exceeds the 4-byte container.",
+      "library_allowed": false,
+      "expect": {
+        "code": "member_out_of_range",
+        "offset": 72
+      },
+      "observed": {
+        "code": "member_out_of_range",
+        "offset": 72
       }
     },
     {

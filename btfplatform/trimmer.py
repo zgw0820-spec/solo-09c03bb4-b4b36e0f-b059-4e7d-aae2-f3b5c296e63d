@@ -113,6 +113,39 @@ def _target_named_composite(idx: BtfIndex, tid: int):
     return None
 
 
+def _transparent_chain(idx: BtfIndex, tid: int) -> tuple[list[int], int]:
+    """Return ``(chain_ids, base_id)`` following TYPEDEF/CONST/VOLATILE/... .
+
+    ``chain_ids`` are the transparent records traversed from ``tid`` (in
+    order, excluding the base).  A transparent ring stops the walk.
+    """
+    chain: list[int] = []
+    seen: set[int] = set()
+    cur = tid
+    while cur and idx.has_id(cur) and cur not in seen:
+        t = idx.type(cur)
+        if t.kind not in TRANSPARENT_KINDS:
+            return chain, cur
+        seen.add(cur)
+        chain.append(cur)
+        cur = t.third
+    return chain, cur
+
+
+def _composite_shape_key(idx: BtfIndex, tid: int):
+    """``(name, struct/union marker)`` for a STRUCT/UNION/FWD, else None."""
+    if tid == 0 or not idx.has_id(tid):
+        return None
+    t = idx.type(tid)
+    if t.kind in (KIND_STRUCT, KIND_UNION):
+        return (idx.string_bytes(t.name_off).decode("utf-8", "replace"),
+                1 if t.kind == KIND_UNION else 0)
+    if t.kind == KIND_FWD:
+        fk = t.third if t.third in (0, 1) else 0
+        return (idx.string_bytes(t.name_off).decode("utf-8", "replace"), fk)
+    return None
+
+
 def build_merged_btf(idx: BtfIndex, paths: list[ResolvedPath],
                      *, kernel_id: Optional[str] = None,
                      probe_ids: Optional[list[str]] = None,
@@ -127,6 +160,11 @@ def build_merged_btf(idx: BtfIndex, paths: list[ResolvedPath],
 
     # Expand closures for retained PTRs whose pointee is a scalar/chain we must
     # keep; named untraversed composites are handled by FWD rewrite below.
+    #
+    # Targets that *were* traversed by some access are kept as their real
+    # composite (with a nuance: a retained type reachable only through a
+    # modifier/typedef chain must keep that chain).  Only named composites the
+    # paths never visited become a deduplicated FWD.
     fwd_plans: dict[tuple[str, int], _FwdPlan] = {}
 
     def schedule_fwd(name: str, fk: int) -> _FwdPlan:
@@ -148,16 +186,21 @@ def build_merged_btf(idx: BtfIndex, paths: list[ResolvedPath],
             if t.kind != KIND_PTR:
                 continue
             target = t.third
-            if target == 0:
-                continue
-            if target in retained:
+            if target == 0 or target in retained:
                 continue
             comp = _target_named_composite(idx, target)
-            if comp is not None:
+            if comp is not None and comp[2] not in retained:
+                # The named composite behind this PTR was not traversed:
+                # convert the pointer to a deduplicated FWD.  Any modifier /
+                # typedef chain in between is *not* needed once the target is
+                # an opaque FWD, so retain only the FWD itself.
                 name, fk, _base = comp
                 schedule_fwd(name, fk)
             else:
-                # Scalar / modifier-chain target: retain the whole chain.
+                # Scalar / modifier-chain target, or a named composite that
+                # another path did traverse.  Retain the whole transparent
+                # chain up to (and, when it was traversed, including) the base
+                # so the pointer still resolves through the same modifiers.
                 cur = target
                 while cur and idx.has_id(cur) and cur not in retained:
                     retained.add(cur)
@@ -168,12 +211,41 @@ def build_merged_btf(idx: BtfIndex, paths: list[ResolvedPath],
                     else:
                         break
 
-    real_ids = sorted(t for t in retained if idx.has_id(t))
-    old_to_new: dict[int, int] = {old: i + 1 for i, old in enumerate(real_ids)}
-    fwd_start_id = len(real_ids) + 1
-    for k, plan in enumerate(sorted(fwd_plans.values(), key=lambda p: (p.name, p.fwd_kind))):
-        plan.new_id = fwd_start_id + k
-    fwd_by_key = {p.key: p for p in fwd_plans.values()}
+    # A traversed named composite with no real definition retained can still
+    # appear only as a generated FWD; collapse such pairs by reusing the real
+    # one, so the export never carries a same-name FWD next to the composite.
+    retained_shapes = {
+        _composite_shape_key(idx, t): t for t in retained if idx.has_id(t)
+    }
+    for key in list(fwd_plans):
+        real = retained_shapes.get(key)
+        if real is not None:
+            del fwd_plans[key]
+
+    def plan_ids():
+        """Return ``(real_ids, old_to_new, fwd_start_id)``.
+
+        Assigns deterministic 1-based ids: real types first, then FWDs by
+        ``(name, kind)``.
+        """
+        rids = sorted(t for t in retained if idx.has_id(t))
+        mapping = {old: i + 1 for i, old in enumerate(rids)}
+        start = len(rids) + 1
+        for k, p in enumerate(sorted(fwd_plans.values(),
+                                     key=lambda p: (p.name, p.fwd_kind))):
+            p.new_id = start + k
+        return rids, mapping, start
+
+    real_ids, old_to_new, fwd_start_id = plan_ids()
+
+    # A composite shape that is retained as a real type but is also the target
+    # of a pointer whose direct pointee chain is not retained is handled by
+    # pointing that pointer at the retained real composite (no duplicate FWD).
+    real_by_shape: dict[tuple[str, int], int] = {}
+    for tid in real_ids:
+        key = _composite_shape_key(idx, tid)
+        if key is not None:
+            real_by_shape.setdefault(key, tid)
 
     strtab = _StringTable()
     out_records: list[bytes] = []
@@ -184,12 +256,26 @@ def build_merged_btf(idx: BtfIndex, paths: list[ResolvedPath],
             return 0
         if old_tid in old_to_new:
             return old_to_new[old_tid]
-        # PTR target escape hatch: rewrite to a generated FWD.
+        # PTR target escape hatch: rewrite to a generated FWD, or reuse an
+        # equivalent named composite that some other path did traverse.
         if source_t is not None and source_t.kind == KIND_PTR:
             comp = _target_named_composite(idx, old_tid)
             if comp is not None:
                 name, fk, _base = comp
-                return schedule_fwd(name, fk).new_id
+                plan = fwd_plans.get((name, fk))
+                if plan is not None:
+                    return plan.new_id
+                real = real_by_shape.get((name, fk))
+                if real is not None:
+                    return old_to_new[real]
+                # Not planned up front (a modifier chain to a named target that
+                # only appeared once emission started): create the FWD and give
+                # it the next deterministic id after every planned FWD.
+                plan = schedule_fwd(name, fk)
+                top = max((p.new_id for p in fwd_plans.values()
+                           if p.new_id), default=fwd_start_id - 1)
+                plan.new_id = top + 1
+                return plan.new_id
         raise BtfError("export_remap_failed",
                        f"cannot remap type id {old_tid} while exporting "
                        f"type #{source_t.id if source_t else '?'}",
@@ -258,16 +344,22 @@ def build_merged_btf(idx: BtfIndex, paths: list[ResolvedPath],
     data = header + type_sec + str_sec
 
     # -- bookkeeping: names that disappeared ------------------------------
-    kept_name_offsets = {t.name_off for old in real_ids for t in [idx.type(old)]}
-    all_type_ids = range(1, idx.type_count + 1)
+    # Bounded scan: only inspect a prefix of the dropped id space so a 32 MiB
+    # packet with 100k+ unrelated types does not force a full-string pass.
     kept_set = set(real_ids)
-    for tid in all_type_ids:
-        if tid not in kept_set:
-            t = idx.type(tid)
-            nm = idx.name(t.name_off)
-            if nm and t.kind in (KIND_STRUCT, KIND_UNION, KIND_INT,
-                                 KIND_TYPEDEF, KIND_FWD):
-                dropped_names.append(f"{nm}#{tid}:{t.kind_name}")
+    dropped_scan_cap = 4096
+    scanned = 0
+    for tid in range(1, idx.type_count + 1):
+        if scanned >= dropped_scan_cap:
+            break
+        if tid in kept_set:
+            continue
+        scanned += 1
+        t = idx.type(tid)
+        nm = idx.name(t.name_off)
+        if nm and t.kind in (KIND_STRUCT, KIND_UNION, KIND_INT,
+                             KIND_TYPEDEF, KIND_FWD):
+            dropped_names.append(f"{nm}#{tid}:{t.kind_name}")
     dropped_names.sort()
 
     import hashlib

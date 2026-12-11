@@ -233,14 +233,22 @@ class Match:
 
 def find_members(idx: BtfIndex, container_id: int, name: str,
                  _acc_bits: int = 0,
-                 _anon: Optional[list[tuple[int, MemberRec]]] = None
-                 ) -> list[Match]:
+                 _anon: Optional[list[tuple[int, MemberRec]]] = None,
+                 _seen: Optional[set[int]] = None) -> list[Match]:
     """Find ``name`` in ``container_id``, penetrating anonymous composites.
 
-    Returns every match; callers decide missing vs ambiguous.
+    Returns every match; callers decide missing vs ambiguous.  ``_seen``
+    guards against an anonymous-composite ring (defensive only: the validator
+    rejects any non-PTR cycle before resolution runs) so a malformed packet can
+    never turn into unbounded recursion / a 500.
     """
     if _anon is None:
         _anon = []
+    if _seen is None:
+        _seen = set()
+    if container_id in _seen:
+        return []
+    seen = _seen | {container_id}
     out: list[Match] = []
     t = idx.type(container_id)
     for m in idx.members(t):
@@ -255,7 +263,7 @@ def find_members(idx: BtfIndex, container_id: int, name: str,
                 out.extend(find_members(
                     idx, base_tid, name,
                     _acc_bits + anon_bits,
-                    _anon + [(container_id, m)]))
+                    _anon + [(container_id, m)], seen))
     return out
 
 
@@ -303,6 +311,10 @@ class ResolvedPath:
             ids.add(hop["base_type_id"])
             for ac in hop.get("anonymous_chain", []):
                 ids.add(ac["container_type_id"])
+                # The anonymous member's *direct* type (and its transparent
+                # chain, if any) must survive so the retained container can
+                # still renumber that member reference on export.
+                ids.add(ac.get("member_type_id", 0))
             if "deref" in hop:
                 ids.add(hop["deref"]["ptr_type_id"])
                 ids.add(hop["deref"]["target_type_id"])
@@ -347,7 +359,7 @@ def resolve_access(idx: BtfIndex, root: Optional[str], path: str,
     root_name, segs, display = parse_spec(root, path)
     access = access or {"root": root_name, "path": path}
 
-    composites = idx.composite_by_name().get(root_name, [])
+    composites = idx.composite_ids_by_name(root_name)
     if not composites:
         raise PathError(
             "root_not_found",
@@ -422,6 +434,7 @@ def resolve_access(idx: BtfIndex, root: Optional[str], path: str,
             "member_index": am.index,
             "member_name": idx.name(am.name_off),
             "member_btf_offset": am.file_off,
+            "member_type_id": am.type_id,
             "offset_bits": member_bit_start(idx.type(cid), am),
         } for cid, am in match.anon_chain]
 
